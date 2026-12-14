@@ -24,6 +24,15 @@ input="$(cat 2>/dev/null || true)"
 [ -n "${TMUX_PANE:-}" ] || exit 0
 command -v jq >/dev/null 2>&1 || exit 0
 
+# タブ名の目印（agent-tab-mark、tmux の set-titles-string から呼ばれる）をすぐ見直させる。
+# このペインのセッションにつながっている端末のステータス行を描き直すと、タブ名も作り直される。
+refresh_tabs() {
+  local c
+  tmux list-clients -t "$TMUX_PANE" -F '#{client_name}' 2>/dev/null |
+    while IFS= read -r c; do tmux refresh-client -S -t "$c" 2>/dev/null; done
+  return 0
+}
+
 # ミリ秒の時刻。Mac の date は %N を受け付けないので perl で取る
 now_ms() {
   local t
@@ -115,7 +124,7 @@ else
     SubagentStop)
       # agent_id が無い SubagentStop は、どのサブエージェントか分からないので状態を変えない
       exit 0 ;;
-    SessionEnd) rm -f "$file"; exit 0 ;;
+    SessionEnd) rm -f "$file"; refresh_tabs; exit 0 ;;
     *) exit 0 ;;
   esac
 fi
@@ -141,4 +150,7 @@ jq -n --arg kind "$kind" --arg state "$state" --arg event "$event" \
   '{agent:$kind, state:$state, event:$event, session_id:$session, pane:$pane, ts:$ts, prompt_ts:$prompt_ts, prompt_sha:$sha, pending:$pending}' \
   >"$tmp" 2>/dev/null && mv -f "$tmp" "$file"
 rm -f "$tmp" 2>/dev/null
+# Esc で中断した後は状態が working のまま残り、次の指示でも状態は変わらないので、
+# 指示を受け付けた時は状態が同じでも見直させる
+if [ "$state" != "$cur_state" ] || [ "$event" = UserPromptSubmit ]; then refresh_tabs; fi
 exit 0

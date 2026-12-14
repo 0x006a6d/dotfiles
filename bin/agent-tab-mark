@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+# tmux のセッション 1 つについて、中のエージェントの状態をまとめた目印を出す。
+# tmux の set-titles-string から呼ばれ、外側の端末（WezTerm）のタブ名の先頭に付く。
+# wezterm.lua がこの目印を外して、タブの背景色に変える。
+#
+#   agent-tab-mark <セッション>
+#
+# 出力（改行なし）:
+#   "[blocked] "  承認待ちのペインが 1 つでもある
+#   "[working] "  承認待ちは無く、作業中のペインがある
+#   "[background] "  どちらも無いが、ペインから起動したプロセスが裏で動いている（CPU を使っている）
+#   "[standby] "  裏のプロセスはあるが、待機しているだけ（CPU をほぼ使っていない）
+#   ""            どれも無い（入力待ち・エージェントなし）
+#
+# 状態は agent-state-hook が書く ~/.cache/agent-state/<ペイン番号>.json から読む。
+# Esc の中断では hook が来ず working のまま残る。作業中は画面の下に「esc to interrupt」が
+# 出るので、working なのに画面の最後の 10 行に「esc to」が無く、前に見たときも無くて画面も
+# 同じなら、中断されたとみなして数えない（状態ファイルは書き換えない）。
+# 裏で動いているプロセスは、環境変数 TMUX_PANE（起動元のペイン番号）で探す。数えるのは
+#   ・ペインのプロセスの木から切り離されたもの（nohup や setsid で起動したサーバーなど。待機中も数える）
+#   ・Claude の Bash が起動して、まだ残っているもの（コマンドラインに .claude/shell-snapshots/ を持つ
+#     プロセスとその子孫）
+# ペインのシェル、エージェント本体、エージェントが常時つないでいる MCP サーバー、Codex の
+# 常駐サーバー（app-server-daemon）は数えない。
+# 動いているか待機かは、数えたプロセスの CPU 時間（/proc/<pid>/stat の utime + stime）を
+# 前回の見直し時と比べて決める。合計の増え方が 1 秒あたり 1 ティック（1 コアの 1%）以上なら
+# 動いている。前回から 5 秒たっていないときは、前回の判定をそのまま使う。前回の記録が 60 秒より
+# 古いときは比べず、待機として始める。
+# 別の tmux サーバーの同じ番号のペインと混ざらないよう、環境変数 TMUX（ソケットとサーバーの
+# プロセス番号）も合うものだけを数える。
+# /proc が無い環境（Mac）と、連想配列の無い古い bash では判定しない。
+# 失敗しても何も出さずに 0 で終わる（タブ名を壊さない）。
+
+session="${1:-}"
+[ -n "$session" ] || exit 0
+command -v jq >/dev/null 2>&1 || exit 0
+dir="${AGENT_STATE_DIR:-$HOME/.cache/agent-state}"
+mkdir -p "$dir" 2>/dev/null
+# 記録ファイルの名前に入れる tmux サーバーのプロセス番号（別のサーバーの同じ番号の
+# セッションやペインと記録が混ざらないようにする）
+srv="$(tmux display-message -p '#{pid}' 2>/dev/null)"
+
+sha_of() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum | cut -d' ' -f1; else shasum -a 256 | cut -d' ' -f1; fi
+}
+
+# working のペインが本当に作業中なら 0
+still_working() {
+  local pane="$1" width="$2" ts="$3" miss="$dir/tab-$srv-pane-${1#%}.miss" screen bottom cur
+  # 狭いペインでは「esc to」が切れうるので判定しない（agentctl と同じ）
+  [ "${width:-0}" -ge 30 ] || return 0
+  screen="$(tmux capture-pane -p -t "$pane" 2>/dev/null)" || return 0
+  bottom="$(printf '%s\n' "$screen" |
+    awk '{ buf[NR] = $0 } /[^[:space:]]/ { last = NR } END { for (i = 1; i <= last; i++) print buf[i] }' |
+    tail -n 10)"
+  if grep -qiF 'esc to' <<<"$bottom"; then
+    rm -f "$miss" 2>/dev/null
+    return 0
+  fi
+  cur="$ts $(printf '%s' "$screen" | sha_of)"
+  if [ -f "$miss" ] && [ "$(cat "$miss" 2>/dev/null)" = "$cur" ]; then
+    return 1
+  fi
+  printf '%s' "$cur" >"$miss" 2>/dev/null
+  return 0
+}
+
+# セッションのペインから起動して裏に残っているプロセスの番号を bg_pids に入れる。
+# 引数は「ペイン番号|ペインのプロセス番号」の並び。/proc の走査は 1 回だけ行う。
+bg_pids=()
+collect_background() {
+  local -A ppid_of args_of root_of pane_of server_ok
+  local e pid p rest rec file val server pat=() in_tree from_bash mine depth root
+  for e in "$@"; do
+    root_of[${e%%|*}]="${e#*|}"
+    pat+=(-e "TMUX_PANE=${e%%|*}")
+  done
+  [ "${#pat[@]}" -gt 0 ] || return 0
+  while read -r pid p rest; do
+    ppid_of[$pid]="$p"
+    args_of[$pid]="$rest"
+  done < <(ps -eo pid=,ppid=,args= 2>/dev/null)
+  # このサーバーが子に渡す TMUX の先頭（ソケットのパスとサーバーのプロセス番号）
+  server="$(tmux display-message -p '#{socket_path},#{pid},' 2>/dev/null)"
+  while IFS= read -r -d '' rec; do
+    file="${rec%%:*}"
+    val="${rec#*:}"
+    pid="${file#/proc/}"
+    pid="${pid%/environ}"
+    case "$val" in
+      TMUX_PANE=*) pane_of[$pid]="${val#TMUX_PANE=}" ;;
+      TMUX=*) case "${val#TMUX=}" in "$server"*) server_ok[$pid]=1 ;; esac ;;
+    esac
+  done < <(grep -aszxH "${pat[@]}" -e 'TMUX=.*' /proc/[0-9]*/environ 2>/dev/null)
+  for pid in "${!pane_of[@]}"; do
+    [ -n "${ppid_of[$pid]:-}" ] || continue
+    if [ -n "$server" ] && [ -z "${server_ok[$pid]:-}" ]; then continue; fi
+    # Codex が自分用に常駐させるサーバーは、エージェント本体の一部として数えない
+    case "${args_of[$pid]}" in */.codex/packages/app-server-daemon/*) continue ;; esac
+    root="${root_of[${pane_of[$pid]}]:-}"
+    in_tree=0 from_bash=0 mine=0 depth=0
+    p="$pid"
+    while [ -n "$p" ] && [ "$p" != 0 ] && [ "$p" != 1 ] && [ "$depth" -lt 64 ]; do
+      [ "$p" = "$$" ] && mine=1
+      [ "$p" = "$root" ] && in_tree=1
+      case "${args_of[$p]:-}" in *.claude/shell-snapshots/*) from_bash=1 ;; esac
+      p="${ppid_of[$p]:-}"
+      depth=$((depth + 1))
+    done
+    [ "$mine" = 1 ] && continue
+    if [ "$in_tree" = 0 ] || [ "$from_bash" = 1 ]; then bg_pids+=("$pid"); fi
+  done
+  return 0
+}
+
+# bg_pids の CPU 時間を前回の記録と比べ、background か standby を出す。
+# 記録: 1 行目「時刻 判定」、2 行目から「プロセス番号 開始時刻 ティック」。
+# プロセス番号は使い回されるので、開始時刻も同じときだけ前回と比べる。
+cpu_verdict() {
+  local rec="$dir/tab-$srv-${session#\$}.cpu" now t0=0 v0="" pid start line rest ticks delta=0 seen=0 verdict
+  local -A old
+  now="$(date +%s)"
+  if [ -f "$rec" ]; then
+    {
+      read -r t0 v0
+      while read -r pid start ticks; do old[$pid]="$start $ticks"; done
+    } <"$rec"
+  fi
+  case "$t0" in '' | *[!0-9]*) t0=0 ;; esac
+  local out="" elapsed=$((now - t0)) stale=0
+  if [ -n "$v0" ] && [ "$elapsed" -ge 0 ] && [ "$elapsed" -lt 5 ]; then
+    printf '%s' "$v0"
+    return 0
+  fi
+  # 前回の記録が 60 秒より古いとき（裏のプロセスが無かった間や、作業中だった間は記録を
+  # 更新しない）は、長い期間の平均になって今の動きと合わないので、記録が無いものとして扱う。
+  # 時計が戻って前回の時刻が先になったときも同じ
+  if [ "$elapsed" -lt 0 ] || [ "$elapsed" -gt 60 ]; then stale=1; fi
+  for pid in "${bg_pids[@]}"; do
+    read -r line <"/proc/$pid/stat" 2>/dev/null || continue
+    rest="${line##*) }"
+    # shellcheck disable=SC2086
+    set -- $rest
+    ticks=$((${12:-0} + ${13:-0}))
+    start="${20:-0}"
+    out+="$pid $start $ticks"$'\n'
+    if [ "$stale" = 0 ] && [ "${old[$pid]:-}" != "" ] && [ "${old[$pid]%% *}" = "$start" ]; then
+      seen=1
+      delta=$((delta + ticks - ${old[$pid]##* }))
+    fi
+  done
+  # 前回の記録が無いか、比べられるプロセスが無いときは、待機として始める（次の見直しで決まる）
+  verdict=standby
+  if [ "$seen" = 1 ] && [ "$t0" -gt 0 ] && [ "$delta" -ge "$elapsed" ]; then verdict=background; fi
+  printf '%s %s\n%s' "$now" "$verdict" "$out" >"$rec" 2>/dev/null
+  printf '%s' "$verdict"
+}
+
+blocked=0
+working=0
+panes=()
+while IFS='|' read -r pane width root; do
+  [ -n "$pane" ] || continue
+  panes+=("$pane|$root")
+  f="$dir/${pane#%}.json"
+  [ -s "$f" ] || continue
+  IFS='|' read -r st ts < <(jq -r '[(.state // "none"), ((.ts // "") | tostring)] | join("|")' "$f" 2>/dev/null)
+  case "$st" in
+    blocked) blocked=1 ;;
+    working) if still_working "$pane" "$width" "$ts"; then working=1; fi ;;
+  esac
+done < <(tmux list-panes -s -t "$session" -F '#{pane_id}|#{pane_width}|#{pane_pid}' 2>/dev/null)
+
+mark=""
+if [ "$blocked" = 1 ]; then
+  mark='[blocked] '
+elif [ "$working" = 1 ]; then
+  mark='[working] '
+elif [ -d /proc/self ] && [ "${BASH_VERSINFO[0]:-0}" -ge 4 ]; then
+  collect_background "${panes[@]}"
+  if [ "${#bg_pids[@]}" -gt 0 ]; then mark="[$(cpu_verdict)] "; fi
+fi
+printf '%s' "$mark"
+
+# tmux は、このスクリプトの出力が変わってもタブ名をすぐには作り直さない（次の描き直しで
+# 前回の出力を使う）。前回と変わったときは、少し後にこのセッションの端末を描き直させる。
+# 前回の出力を記録できないときは、毎回描き直しを頼むことになるので頼まない。
+last="$dir/tab-$srv-${session#\$}.last"
+if [ "$(cat "$last" 2>/dev/null)" != "$mark" ] && printf '%s' "$mark" 2>/dev/null >"$last"; then
+  (
+    sleep 0.3
+    tmux list-clients -t "$session" -F '#{client_name}' 2>/dev/null |
+      while IFS= read -r c; do tmux refresh-client -S -t "$c" 2>/dev/null; done
+  ) >/dev/null 2>&1 &
+fi
+exit 0

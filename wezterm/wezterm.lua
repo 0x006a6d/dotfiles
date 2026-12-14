@@ -91,10 +91,28 @@ wezterm.on("format-tab-title", function(tab, tabs, panes, config, hover, max_wid
     background = "#1e3a8a"
     foreground = "#FFFFFF"
   end
+  -- tmux がタブ名の先頭に付けるエージェントの状態の目印（agent-tab-mark）を外し、
+  -- 開いていないタブは背景色で示す（承認待ち=赤、作業中=黄、入力待ちだが裏でプロセスが
+  -- 動いている=緑）。開いているタブは青のまま。裏のプロセスが待機しているだけ（standby）の
+  -- タブは、目印を外すだけで色は付けない
+  local state_colors = {
+    blocked = "#b91c1c",
+    working = "#ca8a04",
+    background = "#15803d",
+    standby = false,
+  }
+  local pane_title = tab.active_pane.title
+  local state, rest = pane_title:match("^%[(%a+)%] (.*)$")
+  if state_colors[state] ~= nil then
+    pane_title = rest
+    if state_colors[state] and not tab.is_active then
+      background = state_colors[state]
+    end
+  end
   local edge_foreground = background
   -- retro タブバーは max_width を超えた分を右から切り捨てるので、
   -- 半円2セル + タイトル前後の余白2セル + 区切り1セル込みで max_width に収める
-  local title = " " .. wezterm.truncate_right(tab.active_pane.title, max_width - 5) .. " "
+  local title = " " .. wezterm.truncate_right(pane_title, max_width - 5) .. " "
   return {
     { Background = { Color = edge_background } },
     { Foreground = { Color = edge_foreground } },
