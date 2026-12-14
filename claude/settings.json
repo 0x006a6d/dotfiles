@@ -2,7 +2,7 @@
   "env": {
     "CLAUDE_CODE_DISABLE_TERMINAL_TITLE": "1"
   },
-  "model": "opus",
+  "model": "fable",
   "hooks": {
     "SubagentStop": [
       {
@@ -168,7 +168,8 @@
     "codex@openai-codex": true,
     "frontend-design@claude-plugins-official": true,
     "swift-lsp@claude-plugins-official": true,
-    "makerskills@makerskills": true
+    "makerskills@makerskills": true,
+    "agy@agy-staff": true
   },
   "extraKnownMarketplaces": {
     "0x006a6d": {
@@ -188,15 +189,21 @@
         "source": "github",
         "repo": "coreyhaines31/makerskills"
       }
+    },
+    "agy-staff": {
+      "source": {
+        "source": "github",
+        "repo": "keli-wen/agy-staff"
+      }
     }
   },
   "language": "japanese",
   "modelSettings": {
     "claude-fable-5-1": {
-      "autoCompactWindow": 400000
+      "autoCompactWindow": "auto"
     },
     "claude-fable-5-2": {
-      "autoCompactWindow": 400000
+      "autoCompactWindow": "auto"
     }
   },
   "tui": "fullscreen",
@@ -204,6 +211,6 @@
   "skipDangerousModePermissionPrompt": true,
   "theme": "dark",
   "switchModelsOnFlag": true,
-  "agentPushNotifEnabled": true,
-  "remoteControlAtStartup": true
+  "remoteControlAtStartup": true,
+  "agentPushNotifEnabled": true
 }
