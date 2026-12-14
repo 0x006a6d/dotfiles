@@ -39,6 +39,14 @@ link "$DOTFILES/claude/scripts"          "$HOME/.claude/scripts"
 # ここで貼らないと hook がファイル不在で失敗する (fail-open にはしない方針)
 link "$DOTFILES/claude/hooks"            "$HOME/.claude/hooks"
 
+# --- どの環境でも: agy / Codex のステータス行を Claude Code と同じ形にする ---
+# スクリプトは symlink。設定ファイルは端末ごとの内容（信頼済みフォルダ等）を含み
+# 本体も書き換えるのでファイルごとは管理せず、必要な項目だけを無ければ足す
+link "$DOTFILES/agy/statusline.py"             "$HOME/.gemini/antigravity-cli/statusline.py"
+python3 "$DOTFILES/agy/add_statusline_config.py"
+link "$DOTFILES/codex/statusline_provider.py"  "$HOME/.codex/statusline_provider.py"
+python3 "$DOTFILES/codex/add_statusline_config.py"
+
 # --- mac: Karabiner はGUIが設定ファイルを書き換えるためディレクトリごと symlink ---
 if [ "$OS" = mac ]; then
   link "$DOTFILES/karabiner" "$HOME/.config/karabiner"
