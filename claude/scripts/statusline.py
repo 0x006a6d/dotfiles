@@ -31,6 +31,9 @@ def fmt(label, pct, label_style=BOLD):
     return f'{label_style}{label}{R} {gradient(pct)}{ring(pct)} {p}%{R}'
 
 model = data.get('model', {}).get('display_name', 'Claude')
+effort = (data.get('effort') or {}).get('level')
+if effort:
+    model = f'{model} ({effort})'
 parts = [f'{BOLD}{model}{R}']
 
 ctx = data.get('context_window', {}).get('used_percentage')
