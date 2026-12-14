@@ -7,13 +7,42 @@ local is_windows = triple:find("windows") ~= nil
 -- Show which key table is active in the status area
 wezterm.on("update-right-status", function(window, pane)
   local name = window:active_key_table()
+  -- Ctrl+数字 の2桁目待ちは一瞬で終わるので表示しない
+  if name and name:find("^tab_second_digit_") then
+    name = nil
+  end
   if name then
     name = "TABLE: " .. name
   end
   window:set_right_status(name or "")
 end)
 
-return {
+-- タブ名の先頭の番号を返す（"2:bash" なら "2"）。tmux が先頭に付ける状態の目印は外す。
+-- 番号で始まらないタブ（"main:bash" など）は nil
+local function tab_number(tab)
+  local title = tab:active_pane():get_title()
+  local rest = title:match("^%[%a+%] (.*)$")
+  if rest then
+    title = rest
+  end
+  return title:match("^(%d+):")
+end
+
+-- タブ名の先頭の番号が number のタブへ移動する。無ければ何もせず false を返す
+local function activate_tab_number(window, number)
+  for _, tab in ipairs(window:mux_window():tabs()) do
+    if tab_number(tab) == number then
+      tab:activate()
+      return true
+    end
+  end
+  return false
+end
+
+-- Ctrl+数字 を押したあと、続けて Ctrl+数字 を押すと2桁の番号になる。その待ち時間
+local TAB_SECOND_DIGIT_MS = 500
+
+local M = {
   keys = {
     {
       -- workspaceの切り替え
@@ -127,16 +156,7 @@ return {
     -- フォントサイズのリセット
     { key = "0", mods = "CTRL", action = act.ResetFontSize },
 
-    -- タブ切替 Ctrl + 数字 (元: Cmd+数字)
-    { key = "1", mods = "CTRL", action = act.ActivateTab(0) },
-    { key = "2", mods = "CTRL", action = act.ActivateTab(1) },
-    { key = "3", mods = "CTRL", action = act.ActivateTab(2) },
-    { key = "4", mods = "CTRL", action = act.ActivateTab(3) },
-    { key = "5", mods = "CTRL", action = act.ActivateTab(4) },
-    { key = "6", mods = "CTRL", action = act.ActivateTab(5) },
-    { key = "7", mods = "CTRL", action = act.ActivateTab(6) },
-    { key = "8", mods = "CTRL", action = act.ActivateTab(7) },
-    { key = "9", mods = "CTRL", action = act.ActivateTab(-1) },
+    -- タブ切替 Ctrl + 数字 は、ファイルの末尾でまとめて足す（タブ名の先頭の番号で移動）
 
     -- 設定再読み込み
     { key = "r", mods = "SHIFT|CTRL", action = act.ReloadConfiguration },
@@ -225,3 +245,51 @@ return {
     },
   },
 }
+
+-- タブ切替 Ctrl + 数字: タブに書いてある番号（タブ名の先頭）のタブへ移動する。
+-- 左から数えた順番ではない。2桁の番号は、Ctrl+数字 を押してから TAB_SECOND_DIGIT_MS の間に
+-- 続けて Ctrl+数字 を押す（Ctrl+1 → Ctrl+0 で 10）。1桁目を押した時点でその番号のタブへ移動し、
+-- 2桁の番号のタブが無ければ、2回目に押した数字のタブへ移動する
+local function wait_second_digit(window, pane, first)
+  window:perform_action(
+    act.ActivateKeyTable({
+      name = "tab_second_digit_" .. first,
+      one_shot = true,
+      timeout_milliseconds = TAB_SECOND_DIGIT_MS,
+    }),
+    pane
+  )
+end
+
+for first = 1, 9 do
+  local first_str = tostring(first)
+  table.insert(M.keys, {
+    key = first_str,
+    mods = "CTRL",
+    action = wezterm.action_callback(function(window, pane)
+      activate_tab_number(window, first_str)
+      wait_second_digit(window, pane, first_str)
+    end),
+  })
+
+  local second_keys = {}
+  for second = 0, 9 do
+    local second_str = tostring(second)
+    table.insert(second_keys, {
+      key = second_str,
+      mods = "CTRL",
+      action = wezterm.action_callback(function(window, pane)
+        if activate_tab_number(window, first_str .. second_str) then
+          return
+        end
+        if second > 0 then
+          activate_tab_number(window, second_str)
+          wait_second_digit(window, pane, second_str)
+        end
+      end),
+    })
+  end
+  M.key_tables["tab_second_digit_" .. first_str] = second_keys
+end
+
+return M
