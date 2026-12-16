@@ -63,11 +63,82 @@ except Exception:
 PINK = '\033[38;2;255;135;175m'
 
 
+def windows_flag(command):
+    """Parse Windows quoting before checking options, excluding prompt values."""
+    import ctypes as ct
+    split = ct.windll.shell32.CommandLineToArgvW
+    split.argtypes = [ct.c_wchar_p, ct.POINTER(ct.c_int)]
+    split.restype = ct.POINTER(ct.c_wchar_p)
+    count = ct.c_int()
+    ptr = split(command, ct.byref(count))
+    if not ptr:
+        return None
+    try:
+        args = iter(ptr[1:count.value])
+    finally:
+        ct.windll.kernel32.LocalFree(ct.cast(ptr, ct.c_void_p))
+    for arg in args:
+        if arg == '--':
+            break
+        if arg in ('-i', '--prompt-interactive', '-p', '--print', '--prompt',
+                   '--model', '--agent', '--mode', '--settings', '--add-dir',
+                   '--conversation', '-r', '--effort', '--input-format',
+                   '--output-format', '--json-schema', '--log-file', '--project',
+                   '--print-timeout'):
+            next(args, None)
+        elif arg in ('--dangerously-skip-permissions', '--dangerously-skip-permissions=true'):
+            return True
+    return False
+
+
+def windows_bypass():
+    """True/False for a known agy launch, None when it cannot be verified."""
+    root = os.getenv('SystemRoot')
+    if not root:
+        return None
+    shell = os.path.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    script = r"""
+    $ErrorActionPreference = 'Stop'
+    $p = %d
+    $parents = @{}
+    Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,Name | ForEach-Object {
+        $parents[[int]$_.ProcessId] = $_
+    }
+    while ($p -gt 0 -and $parents.ContainsKey($p)) {
+        $proc = $parents[$p]
+        $parents.Remove($p)
+        if ($proc.Name -eq 'agy.exe' -or $proc.Name -like 'agy.exe.*.old' -or $proc.Name -eq 'node.exe') {
+            $cmd = (Get-CimInstance Win32_Process -Filter "ProcessId=$p" -Property CommandLine).CommandLine
+            if (!$cmd) { exit 2 }
+            if ($proc.Name -ne 'node.exe' -or $cmd -match '(?i)[\\/]agy[.](js|cjs|mjs)"?(\s|$)') {
+                [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+                [Console]::Write($cmd)
+                exit 0
+            }
+        }
+        $p = [int]$proc.ParentProcessId
+    }
+    exit 2
+    """ % os.getppid()
+    try:
+        result = subprocess.run(
+            [shell, '-NoProfile', '-NonInteractive', '-Command', script],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, timeout=2)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode or not result.stdout:
+        return None
+    return windows_flag(result.stdout.decode("utf-8", errors="replace"))
+
+
 def agy_bypass():
     """親プロセスを辿り、agy が --dangerously-skip-permissions 付きで起動されたかを見る。
 
     agy は statusline の JSON にこの起動オプションを入れないため。
     """
+    if sys.platform == 'win32':
+        return windows_bypass()
     pid = os.getppid()
     for _ in range(8):
         if pid <= 1:
@@ -86,6 +157,12 @@ def agy_bypass():
 
 
 line = '  '.join(parts)
-if agy_bypass():
+bypass = agy_bypass()
+if bypass is None:
+    line += f'\n{PINK}permissions unknown{R}'
+elif bypass:
     line += f'\n{PINK}⏵⏵ bypass permissions on{R}'
+elif sys.platform == 'win32' and isinstance(data.get('cycle_mode'), str) and data['cycle_mode']:
+    mode = data['cycle_mode'].replace('_', ' ').replace('-', ' ')
+    line += f'\n{PINK}⏵⏵ {mode} mode on{R}'
 print(line, end='')

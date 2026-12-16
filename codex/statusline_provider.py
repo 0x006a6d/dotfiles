@@ -100,14 +100,16 @@ def render(state):
 
     row = {"type": "row", "props": {"gap": 2, "rowGap": 0, "wrap": "wrap"}, "children": children}
 
-    # 承認なし（--dangerously-bypass-approvals-and-sandbox）のときだけ Claude Code と同じ2行目を出す
     approval = (thread.get("approval") or {}).get("policy")
-    # 承認なしで起動すると permissions は type disabled か null で来る（バックグラウンドサーバー経由だと null）
     perm_type = (thread.get("permissions") or {}).get("type")
     if approval == "never" and perm_type in (None, "disabled"):
-        bypass = {"type": "text", "props": {"color": PINK}, "children": ["⏵⏵ bypass permissions on"]}
-        return {"type": "col", "props": {"gap": 0}, "children": [row, bypass]}
-    return row
+        label = "bypass permissions on"
+    elif sys.platform == "win32" and isinstance(approval, str) and approval:
+        label = f"approval: {approval}"
+    else:
+        return row
+    mode = {"type": "text", "props": {"color": PINK}, "children": [f"⏵⏵ {label}"]}
+    return {"type": "col", "props": {"gap": 0}, "children": [row, mode]}
 
 
 def respond(method, params):

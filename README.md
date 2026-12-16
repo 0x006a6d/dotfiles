@@ -113,3 +113,45 @@ bwsx project list        # 素の bws サブコマンドも通る
 ## 注意
 
 - WSLでは `cmd.exe /c 'echo %USERNAME%'` でWindowsユーザー名を動的取得（ベタ書きしない）。
+
+### Windows 版のステータス行
+
+Windows 側の PowerShell でリポジトリのルートから次を実行する。Python 3.12 を使う。既存の同名スクリプトは上書きされる。
+
+```powershell
+New-Item -ItemType Directory -Force "$HOME/.claude/scripts", "$HOME/.gemini/antigravity-cli", "$HOME/.codex"
+Copy-Item claude/scripts/statusline.py, claude/scripts/claude-display.py "$HOME/.claude/scripts/"
+Copy-Item agy/statusline.py "$HOME/.gemini/antigravity-cli/"
+Copy-Item codex/statusline_provider.py "$HOME/.codex/"
+```
+
+各設定ファイルの該当項目だけを編集する。既存のセクションにはキーを追記する。
+Claude Code の `~/.claude/settings.json` では次の設定で Orca への通知も維持する。
+
+```json
+{"statusLine":{"type":"command","command":"python -X utf8 ~/.claude/scripts/claude-display.py"}}
+```
+
+agy の `~/.gemini/antigravity-cli/settings.json` では次を使う。
+
+```json
+{"statusLine":{"type":"command","command":"python -X utf8 ~/.gemini/antigravity-cli/statusline.py"}}
+```
+
+Codex の `~/.codex/config.toml` では次を使う。
+
+```toml
+[features]
+tui_extensions_statusline = true
+
+[tui]
+status_line_provider = { server = "claude-like-statusline", tool = "statusline" }
+status_line = ["model", "context-used", "five-hour-limit", "weekly-limit", "current-dir", "git-branch"]
+
+[mcp_servers.claude-like-statusline]
+command = "python"
+args = ["-X", "utf8", "-u", "~/.codex/statusline_provider.py"]
+```
+
+設定例の `~/` は Windows のホームの絶対パスに置き換える。区切りにはスラッシュを使う。
+空白を含むパスは JSON の command 内で二重引用符をエスケープして囲む。
