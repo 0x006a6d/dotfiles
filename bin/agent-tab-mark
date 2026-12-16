@@ -28,6 +28,9 @@
 # 古いときは比べず、待機として始める。
 # 別の tmux サーバーの同じ番号のペインと混ざらないよう、環境変数 TMUX（ソケットとサーバーの
 # プロセス番号）も合うものだけを数える。
+# Windows の exe（WSL から起動した cmd.exe・powershell.exe など）は、Linux からは中継プロセス
+# （/init <exe のパス> ...）しか見えず、その CPU 時間は Windows 側の動きを映さない。数えた
+# プロセスに中継が 1 つでもあれば、CPU 時間を比べずに動いているとみなす。
 # /proc が無い環境（Mac）と、連想配列の無い古い bash では判定しない。
 # 失敗しても何も出さずに 0 で終わる（タブ名を壊さない）。
 
@@ -67,7 +70,9 @@ still_working() {
 
 # セッションのペインから起動して裏に残っているプロセスの番号を bg_pids に入れる。
 # 引数は「ペイン番号|ペインのプロセス番号」の並び。/proc の走査は 1 回だけ行う。
+# 数えた中に Windows の exe の中継プロセスがあれば bg_interop を 1 にする。
 bg_pids=()
+bg_interop=0
 collect_background() {
   local -A ppid_of args_of root_of pane_of server_ok
   local e pid p rest rec file val server pat=() in_tree from_bash mine depth root
@@ -108,7 +113,12 @@ collect_background() {
       depth=$((depth + 1))
     done
     [ "$mine" = 1 ] && continue
-    if [ "$in_tree" = 0 ] || [ "$from_bash" = 1 ]; then bg_pids+=("$pid"); fi
+    if [ "$in_tree" = 0 ] || [ "$from_bash" = 1 ]; then
+      bg_pids+=("$pid")
+      case "${args_of[$pid]}" in
+        "/init /"*.[eE][xX][eE] | "/init /"*.[eE][xX][eE]" "*) bg_interop=1 ;;
+      esac
+    fi
   done
   return 0
 }
@@ -178,7 +188,14 @@ elif [ "$working" = 1 ]; then
   mark='[working] '
 elif [ -d /proc/self ] && [ "${BASH_VERSINFO[0]:-0}" -ge 4 ]; then
   collect_background "${panes[@]}"
-  if [ "${#bg_pids[@]}" -gt 0 ]; then mark="[$(cpu_verdict)] "; fi
+  if [ "$bg_interop" = 1 ]; then
+    mark='[background] '
+    # CPU 時間の記録は更新しないので消す。残すと、中継が終わった直後の見直しで、
+    # 中継より前の記録と比べてしまう（消しておけば待機から始まる）
+    rm -f "$dir/tab-$srv-${session#\$}.cpu" 2>/dev/null
+  elif [ "${#bg_pids[@]}" -gt 0 ]; then
+    mark="[$(cpu_verdict)] "
+  fi
 fi
 printf '%s' "$mark"
 
