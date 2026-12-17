@@ -130,6 +130,21 @@ else
   echo "append: starship init を ~/.zshrc に追記"
 fi
 
+# --- mac: WezTerm で開いたら自動で tmux に入る設定を ~/.zshrc の末尾から読み込む（冪等）---
+# Linux・WSL は bash/tmux-autoattach.sh が ~/.bashrc 経由で読まれるので追記不要
+if [ "$OS" = mac ]; then
+  if grep -qF "zsh/tmux-autoattach.zsh" "$ZSHRC"; then
+    echo "skip:   ~/.zshrc は既に tmux-autoattach あり"
+  else
+    {
+      echo ""
+      echo "# WezTerm で開いたら自動で tmux に入る（必ず末尾に置く）"
+      echo "[ -r \"$DOTFILES/zsh/tmux-autoattach.zsh\" ] && source \"$DOTFILES/zsh/tmux-autoattach.zsh\""
+    } >> "$ZSHRC"
+    echo "append: tmux-autoattach を ~/.zshrc に追記"
+  fi
+fi
+
 # --- HackGen Console NF（wezterm / starship の設定がグリフを使う）---
 # 実体はリポジトリに置かず公式リリースから取得する。OFL 1.1 なので同梱再配布も
 # できるが、その場合 LICENSE 同梱の義務が生じるうえ 4本で 50MB を超えるため。
