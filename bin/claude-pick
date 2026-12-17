@@ -11,9 +11,11 @@ agent_cmd() {
   esac
 }
 # set -m: ジョブ制御を有効にしてエージェントを独立したプロセスグループにする (tmux のウィンドウ名が bash でなく claude 等になる)
+#   Mac の tmux は zsh -c で動かすが、そこでの set -m は子を端末の前面に渡さず stty が停止する。
+#   そのため Mac では set -m を使わず、対話モードの zsh (zsh -fic) にジョブ制御を任せる。
 # stty susp undef: Ctrl+Z で SIGTSTP が飛ばないようにする (claude 内では undo に割当)
 launch_cmd() {
-  printf 'set -m; export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"; stty susp undef; %s; exec "$SHELL" -l' "$(agent_cmd "$1")"
+  printf 'export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"; stty susp undef; %s; exec "$SHELL" -l' "$(agent_cmd "$1")"
 }
 
 # 既存セッション一覧（新しい順）
@@ -46,7 +48,12 @@ select opt in "${options[@]}"; do
       # セッション名は 1 から空いている最小の番号にする (1, 2, 3, ...)。タブにこの番号が出る
       n=1
       while tmux has-session -t "=$n" 2>/dev/null; do ((n++)); done
-      exec tmux new -s "$n" "$(launch_cmd "$agent")" ;;
+      if [ "$(uname -s)" = Darwin ]; then
+        # ホームで開くと claude のフォルダ信頼の確認が毎回出る (ホームの Yes は保存されない) ので ~/dev で開く
+        exec tmux new -s "$n" -c "$HOME/dev" zsh -fic "$(launch_cmd "$agent")"
+      else
+        exec tmux new -s "$n" "set -m; $(launch_cmd "$agent")"
+      fi ;;
     *)
       exec tmux attach -t "=$opt" ;;
   esac
