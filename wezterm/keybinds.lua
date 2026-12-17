@@ -18,7 +18,7 @@ wezterm.on("update-right-status", function(window, pane)
 end)
 
 -- タブ名の先頭の番号を返す（"2:bash" なら "2"）。tmux が先頭に付ける状態の目印は外す。
--- tmux の main セッションのタブ（"main:bash" など）は "0"、それ以外の番号で始まらないタブは nil
+-- tmux の main セッションのタブ（"main:bash" など）は "main"、それ以外の番号で始まらないタブは nil
 local function tab_number(tab)
   local title = tab:active_pane():get_title()
   local rest = title:match("^%[%a+%] (.*)$")
@@ -26,7 +26,7 @@ local function tab_number(tab)
     title = rest
   end
   if title:match("^main:") then
-    return "0"
+    return "main"
   end
   return title:match("^(%d+):")
 end
@@ -266,7 +266,7 @@ table.insert(M.keys, {
   key = "0",
   mods = "CTRL",
   action = wezterm.action_callback(function(window, _)
-    activate_tab_number(window, "0")
+    activate_tab_number(window, "main")
   end),
 })
 
@@ -291,10 +291,12 @@ for first = 1, 9 do
         if activate_tab_number(window, first_str .. second_str) then
           return
         end
-        activate_tab_number(window, second_str)
-        if second > 0 then
-          wait_second_digit(window, pane, second_str)
+        if second == 0 then
+          activate_tab_number(window, "main")
+          return
         end
+        activate_tab_number(window, second_str)
+        wait_second_digit(window, pane, second_str)
       end),
     })
   end
