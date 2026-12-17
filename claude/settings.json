@@ -2,7 +2,7 @@
   "env": {
     "CLAUDE_CODE_DISABLE_TERMINAL_TITLE": "1"
   },
-  "model": "fable",
+  "model": "opus",
   "hooks": {
     "SubagentStop": [
       {
