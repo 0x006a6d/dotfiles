@@ -151,6 +151,25 @@ $(git -C "$CWD" diff 2>/dev/null)"
     exit 2
   fi
 fi
+# 5 秒で打ち切ってコマンドを動かす。timeout は Mac の標準に無いので、無ければ python3 で同じことをする。
+# 子が起動した認証ヘルパーも残さないよう、プロセスグループごと止める
+run_5s() {
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 5 "$@"
+  else
+    python3 -c '
+import os, signal, subprocess, sys
+p = subprocess.Popen(sys.argv[1:], start_new_session=True)
+try:
+    sys.exit(p.wait(timeout=5))
+except subprocess.TimeoutExpired:
+    os.killpg(p.pid, signal.SIGKILL)
+    p.wait()
+    sys.exit(124)
+' "$@"
+  fi
+}
+
 if [ "$IS_PUSH" = 1 ]; then
   # upstream 未設定 (git push -u の初回) では @{u} が解決できない。
   # その場合は remote に無いコミット全部を見る
@@ -187,7 +206,7 @@ if [ "$IS_PUSH" = 1 ]; then
 "
     # timeout は settings.json の hook timeout(20秒)より十分短くする。
     # hook 自体が timeout すると出力が捨てられ、ガードを通さず実行される
-    if ! printf 'protocol=https\nhost=github.com\n%s\n' "$USERLINE" | timeout 5 git credential fill 2>/dev/null | grep -q '^password='; then
+    if ! printf 'protocol=https\nhost=github.com\n%s\n' "$USERLINE" | run_5s git credential fill 2>/dev/null | grep -q '^password='; then
       echo "BLOCKED: github.com の資格情報を credential fill で引けない。この状態の push は Windows GCM の認証待ちでハングする。先に Windows 側で GCM のブラウザ OAuth を 1 回通すか、'! git -C <repo> push' で手動実行すること。" >&2
       exit 2
     fi

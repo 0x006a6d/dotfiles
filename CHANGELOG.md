@@ -1,3 +1,9 @@
+## [v0.2.1] - 2026-12-17
+
+### bash-guard の認証の確認
+
+timeout コマンドの無い Mac で、認証が引けるのに push を止めていた不具合を直した。timeout が無い端末では python3 で 5 秒の打ち切りをする。
+
 ## [v0.2.0] - 2026-12-17
 
 ### Mac の claude-pick と tmux の自動 attach
