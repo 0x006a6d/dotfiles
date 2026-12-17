@@ -139,7 +139,7 @@ if [ "$OS" = mac ]; then
     {
       echo ""
       echo "# WezTerm で開いたら自動で tmux に入る（必ず末尾に置く）"
-      echo "[ -r \"$DOTFILES/zsh/tmux-autoattach.zsh\" ] && source \"$DOTFILES/zsh/tmux-autoattach.zsh\""
+      printf '[ -r %q ] && source %q\n' "$DOTFILES/zsh/tmux-autoattach.zsh" "$DOTFILES/zsh/tmux-autoattach.zsh"
     } >> "$ZSHRC"
     echo "append: tmux-autoattach を ~/.zshrc に追記"
   fi
