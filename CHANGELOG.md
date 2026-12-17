@@ -4,6 +4,10 @@
 
 Mac で claude-pick の新規セッションが起動せずに止まる不具合を直し、新規セッションを ~/dev で開くようにした。Mac の zsh でも、WezTerm で開いたタブが自動で tmux に入る。install.sh が ~/.zshrc に読み込みの行を足す。
 
+### WezTerm の Ctrl+0
+
+Ctrl+0 で main のタブへ移動する。これまでの Ctrl+0（文字の大きさを元に戻す）は無くした。
+
 ## [v0.1.0] - 2026-12-16
 
 ### Windows 版のステータス行
