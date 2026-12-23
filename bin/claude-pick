@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # エージェントのセッションピッカー
 # WezTerm の LEADER+g から呼ばれる。既存の tmux セッション一覧を出し、
-# 選べば attach、[新規] を選べば claude / codex / agy のどれかを選んで新しいセッションで起動する。
-# どれも確認なしのフラグで起動する (codex だけフラグの名前が違う)。
+# 選べば attach、[新規] を選べば claude / codex / agy / hermes のどれかを選んで新しいセッションで起動する。
+# hermes のほかは確認なしのフラグで起動する (codex だけフラグの名前が違う)。
+# hermes は PC の画面の操作もできるので、確認を外すフラグを付けない (確認の有無は Hermes の承認の設定に従う)。
 agent_cmd() {
   case "$1" in
     claude) echo 'claude --dangerously-skip-permissions' ;;
     codex) echo 'codex --dangerously-bypass-approvals-and-sandbox' ;;
     agy) echo 'agy --dangerously-skip-permissions' ;;
+    hermes) echo 'hermes' ;;
   esac
 }
 # set -m: ジョブ制御を有効にしてエージェントを独立したプロセスグループにする (tmux のウィンドウ名が bash でなく claude 等になる)
@@ -40,7 +42,7 @@ select opt in "${options[@]}"; do
       exit 0 ;;
     "[新規セッション]")
       PS3=$'\n起動するエージェント (番号): '
-      select agent in claude codex agy; do
+      select agent in claude codex agy hermes; do
         [ -n "${agent:-}" ] && break
         echo "無効な選択です。番号で入力してください。"
       done
