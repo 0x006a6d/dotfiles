@@ -1,3 +1,9 @@
+## [v0.2.4] - 2026-12-23
+
+### hermes のタブ名
+
+claude-pick から開いた hermes のタブ名が python3 と出ていたのを、hermes と出るようにした。
+
 ## [v0.2.3] - 2026-12-23
 
 ### claude-pick の新規セッション
