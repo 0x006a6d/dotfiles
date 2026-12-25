@@ -144,6 +144,15 @@
             "timeout": 5
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$HOME/dotfiles/bin/img-pane\" --hook",
+            "timeout": 5
+          }
+        ]
       }
     ],
     "Stop": [

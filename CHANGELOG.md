@@ -1,3 +1,11 @@
+## [v0.3.0] - 2026-12-25
+
+### tmux の中で画像を表示する
+
+bin/img-pane が tmux の右のペインに画像を出す。Claude Code に貼った画像は、フックから自動で出る。q で閉じる (O-319)。
+bash/img.sh の img は、いまのペインに画像を出す。どちらも WezTerm 用で、tmux の allow-passthrough を有効にした (O-318)。
+縮める処理と PNG・JPEG・GIF 以外の形式には、python3 の Pillow が要る。
+
 ## [v0.2.4] - 2026-12-23
 
 ### hermes のタブ名

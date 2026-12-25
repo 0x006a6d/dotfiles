@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+"""tmux の右のペインに画像を出す（WezTerm 用。tmux の allow-passthrough on が要る）。
+
+  img-pane <画像>   右のペインに出す。ペインが無ければ幅 3 分の 1 で開く。最新の 1 枚だけを出す
+  img-pane --hook   Claude Code の UserPromptSubmit hook。貼られた画像を出す
+  img-pane --encode <画像> <桁数> <行数>   その範囲に収まる大きさの指定と中身を出す（bash/img.sh が使う）
+  img-pane --view <状態ファイル> <元のペイン>   右のペインの中で動く表示係（直接は使わない）
+
+ペインの中では q で閉じ、ほかのキーで描き直す。元のペインが無くなると自分で閉じる。
+"""
+import base64
+import fcntl
+import glob
+import io
+import json
+import os
+import re
+import select
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import tty
+
+CACHE = os.path.expanduser("~/.cache/img-pane")
+# tmux が 1 回に受け取れるのは 1MB まで。base64 で 4/3 倍になる分を引いておく
+MAX_BYTES = 740_000
+MAX_SIDE = 2000
+
+
+def tmux(*args):
+    r = subprocess.run(["tmux", *args], capture_output=True, text=True)
+    return r.stdout.rstrip("\n") if r.returncode == 0 else None
+
+
+def show(path, keep_zoom=False, stamp=None):
+    stamp = stamp or time.time_ns()
+    owner = os.environ.get("TMUX_PANE")
+    if not os.environ.get("TMUX") or not owner:
+        sys.exit("img-pane: tmux の中で使う")
+    path = os.path.abspath(path)
+    if not os.path.isfile(path):
+        sys.exit(f"img-pane: ファイルが無い: {path}")
+    # ペイン ID は tmux サーバーごとの番号なので、サーバーの PID と組にする
+    server = os.environ["TMUX"].split(",")[1]
+    os.makedirs(CACHE, exist_ok=True)
+    state = os.path.join(CACHE, f"{server}-{owner.lstrip('%')}")
+    # ほぼ同時に呼ばれたときにペインを2つ開かないよう、確認から印を付けるまでを1つずつにする
+    with open(state + ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        # 状態ファイルの時刻は頼まれた時刻。保存待ちで遅れた古い画像は、新しい画像を上書きしない
+        if os.path.exists(state) and os.stat(state).st_mtime_ns > stamp:
+            return
+        fd, tmp = tempfile.mkstemp(dir=CACHE)
+        with os.fdopen(fd, "w", errors="surrogateescape") as f:
+            f.write(path)
+        os.utime(tmp, ns=(stamp, stamp))
+        os.replace(tmp, state)
+        open_pane(state, owner, keep_zoom)
+
+
+def open_pane(state, owner, keep_zoom):
+    zoomed = tmux("display", "-p", "-t", owner, "#{window_zoomed_flag}") == "1"
+    panes = tmux("list-panes", "-t", owner, "-F", "#{@img_pane_owner}") or ""
+    if owner in panes.split("\n"):
+        if zoomed and not keep_zoom:
+            tmux("resize-pane", "-Z", "-t", owner)  # 拡大したままだと画像のペインが隠れる
+        return
+    # ペインを開くと拡大（ズーム）が解ける。貼った画像の自動表示では、拡大中なら開かない
+    if zoomed and keep_zoom:
+        return
+    # -d: 入力の場所は元のペインのまま
+    new = tmux("split-window", "-d", "-h", "-l", "33%", "-t", owner, "-P", "-F", "#{pane_id}",
+               sys.executable, os.path.realpath(__file__), "--view", state, owner)
+    if not new:
+        sys.exit("img-pane: ペインを開けない（幅が足りない等）")
+    tmux("set", "-p", "-t", new, "@img_pane_owner", owner)
+
+
+def hook():
+    """エージェントを止めないよう、裏に回ってから画像の保存を待つ。失敗しても 0 で終わる。"""
+    stamp = time.time_ns()
+    try:
+        data = json.load(sys.stdin)
+        nums = re.findall(r"\[Image #(\d+)\]", data.get("prompt") or "")
+        session = data.get("session_id") or ""
+        if not nums or not re.fullmatch(r"[\w-]+", session) or not os.environ.get("TMUX_PANE"):
+            return
+        if os.fork():
+            return
+        os.setsid()
+        null = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):
+            os.dup2(null, fd)
+        base = os.environ.get("CLAUDE_CODE_TMPDIR") or "/tmp"
+        pattern = f"{base}/claude-{os.getuid()}/*/{session}/images/{max(map(int, nums))}.*"
+        size = -1
+        for _ in range(50):
+            found = glob.glob(pattern)
+            if found:
+                now = os.path.getsize(found[0])
+                if now and now == size:  # 書き終わるまで待つ
+                    show(found[0], keep_zoom=True, stamp=stamp)
+                    return
+                size = now
+            time.sleep(0.1)
+    except (Exception, SystemExit):
+        pass
+
+
+def has_pillow():
+    try:
+        import PIL  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def upright(data):
+    """写真の向き（EXIF）が付いていないか。WezTerm は向きを見ないので、付いていれば変換が要る"""
+    if not has_pillow():
+        return True
+    from PIL import Image
+    return Image.open(io.BytesIO(data)).getexif().get(0x0112, 1) == 1
+
+
+def load(path):
+    with open(path, "rb") as f:
+        data = f.read()
+    if len(data) <= MAX_BYTES:
+        if data[:4] == b"GIF8" or (data[:4] == b"\x89PNG" or data[:3] == b"\xff\xd8\xff") and upright(data):
+            if max(size(data)) <= MAX_SIDE or not has_pillow():
+                return data
+    if not has_pillow():
+        raise RuntimeError("740KB を超える画像と PNG・JPEG・GIF 以外は、python3 に Pillow が要る")
+    from PIL import Image, ImageOps
+    im = ImageOps.exif_transpose(Image.open(io.BytesIO(data)))
+    if im.mode[0] in "IF":  # 16bit などの白黒。そのまま変換すると 255 を超える値が真っ白になる
+        im = im.convert("F")
+        low, high = im.getextrema()
+        k = 255 / (high - low) if high > low else 0
+        im = im.point(lambda v: v * k - low * k).convert("L")
+    im = im.convert("RGBA" if "A" in im.getbands() or "transparency" in im.info else "RGB")
+    side = MAX_SIDE
+    while True:
+        im.thumbnail((side, side))
+        out = io.BytesIO()
+        im.save(out, "PNG")
+        if out.tell() > MAX_BYTES and im.mode == "RGB":  # 写真は JPEG の方がずっと小さい
+            out = io.BytesIO()
+            im.save(out, "JPEG", quality=90)
+        if out.tell() <= MAX_BYTES:
+            return out.getvalue()
+        side = int(side * 0.8)
+
+
+def size(data):
+    """(横, 縦)。Pillow の無い端末でも動くよう、load が返す 3 形式を自分で読む"""
+    if data[:4] == b"\x89PNG":
+        return struct.unpack(">II", data[16:24])
+    if data[:4] == b"GIF8":
+        return struct.unpack("<HH", data[6:10])
+    i = 2
+    while i + 9 < len(data):  # JPEG: 寸法の入った区画（SOF）まで順に飛ばす
+        if data[i] != 0xFF:
+            break
+        kind = data[i + 1]
+        if kind == 0xFF:
+            i += 1
+        elif 0xC0 <= kind <= 0xCF and kind not in (0xC4, 0xC8, 0xCC):
+            h, w = struct.unpack(">HH", data[i + 5:i + 9])
+            return w, h
+        else:
+            i += 2 + struct.unpack(">H", data[i + 2:i + 4])[0]
+    raise ValueError("画像の寸法を読めない")
+
+
+def fit(data, cols, rows):
+    """収まる大きさの指定。WezTerm は幅と高さを両方渡すと幅だけに合わせるので、片方だけを渡す。
+    文字のマスの横 / 縦は約 0.47。端末の設定で多少変わってもはみ出さないよう 0.5 で計算する"""
+    w, h = size(data)
+    cols, rows = max(cols, 1), max(rows, 1)
+    want = int(rows * w / h / 0.5)
+    # 1 桁に満たない細長い画像は、幅で指定すると下にはみ出す
+    return f"width={min(cols, want)}" if want else f"height={rows}"
+
+
+def out(s):
+    sys.stdout.write(s)
+    sys.stdout.flush()
+
+
+def geometry(me):
+    s = tmux("display", "-p", "-t", me, "#{pane_top} #{pane_left} #{pane_width} #{pane_height}")
+    return [int(x) for x in s.split()] if s else None
+
+
+def wipe(width, height):
+    """画像は文字のマスに貼り付くので、文字で埋めてから消さないと残ることがある"""
+    out("\x1b[H" + "\r\n".join(["." * (width - 1)] * height))
+    time.sleep(0.05)
+    out("\x1b[2J\x1b[H")
+
+
+def draw(path, me):
+    """描けたら True。描く直前に位置が変わっていたら、隣のペインに重ねないよう描かずに False"""
+    try:
+        raw = load(path)
+        geo = geometry(me)
+        if not geo:
+            return False
+        top, left, width, height = geo
+        box = fit(raw, width - 1, height - 1)
+        data = base64.b64encode(raw).decode()
+    except Exception as e:
+        out(f"\x1b[2J\x1b[H表示できない: {path}\r\n{e}".encode(errors="replace").decode())
+        return True
+    wipe(width, height)
+    time.sleep(0.1)
+    seq = (f"\x1b]1337;File=inline=1;{box};"
+           f"preserveAspectRatio=1;doNotMoveCursor=1:{data}\x07")
+    # 外側の端末での絶対位置へ動かしてから描き、元の位置へ戻す
+    body = f"\x1b7\x1b[{top + 1};{left + 1}H{seq}\x1b8"
+    if geometry(me) != geo:
+        return False
+    out("\x1bPtmux;" + body.replace("\x1b", "\x1b\x1b") + "\x1b\\")
+    return True
+
+
+def view(state, owner):
+    me = os.environ["TMUX_PANE"]
+    old = termios.tcgetattr(0)
+    tty.setcbreak(0)
+    out("\x1b[?25l")
+    last, checked, info = None, 0, None
+    try:
+        while True:
+            if time.time() - checked > 0.5:
+                checked = time.time()
+                panes = tmux("list-panes", "-a", "-F", "#{pane_id}")
+                if panes is None or owner not in panes.split("\n"):
+                    return
+                # 大きさ・位置・接続・ウィンドウの切り替えが変わったら描き直す
+                info = tmux("display", "-p", "-t", me, "#{pane_top} #{pane_left} #{pane_width} "
+                            "#{pane_height} #{session_attached} #{window_active} #{window_zoomed_flag}")
+            with open(state, errors="surrogateescape") as f:
+                path = f.read()
+                now = (os.fstat(f.fileno()).st_mtime_ns, info)
+            if info and now != last:
+                last = now if draw(path, me) else None
+            if select.select([0], [], [], 0.2)[0]:
+                if os.read(0, 64) == b"q":
+                    return
+                last, checked = None, 0
+    except (KeyboardInterrupt, FileNotFoundError):
+        pass
+    finally:
+        geo = geometry(me)
+        if geo:
+            wipe(geo[2], geo[3])
+            time.sleep(0.05)
+        termios.tcsetattr(0, termios.TCSADRAIN, old)
+
+
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    if a == ["--hook"]:
+        hook()
+    elif len(a) == 3 and a[0] == "--view":
+        view(a[1], a[2])
+    elif len(a) == 4 and a[0] == "--encode":
+        try:
+            raw = load(a[1])
+            print(fit(raw, int(a[2]), int(a[3])), base64.b64encode(raw).decode())
+        except Exception as e:
+            sys.exit(f"表示できない: {a[1]}: {e}")
+    elif len(a) == 1 and not a[0].startswith("-"):
+        show(a[0])
+    else:
+        sys.exit(__doc__)
