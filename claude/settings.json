@@ -92,6 +92,16 @@
             "timeout": 5
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ ! -f \"$HOME/claude-config/hooks/wait_gate.py\" ] || python3 \"$HOME/claude-config/hooks/wait_gate.py\"",
+            "timeout": 10
+          }
+        ],
+        "matcher": "Bash"
       }
     ],
     "PostToolUse": [

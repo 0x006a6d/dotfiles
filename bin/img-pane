@@ -2,11 +2,12 @@
 """tmux の右のペインに画像を出す（WezTerm 用。tmux の allow-passthrough on が要る）。
 
   img-pane <画像>   右のペインに出す。ペインが無ければ幅 3 分の 1 で開く。最新の 1 枚だけを出す
-  img-pane --hook   Claude Code の UserPromptSubmit hook。貼られた画像を出す
+  img-pane --hook   Claude Code の UserPromptSubmit hook。貼られた画像を全部、縦に並べて出す
+  img-pane --close <ペイン>   そのペインの右に出した画像を閉じる。無ければ終了コード 1（tmux の Ctrl+q が使う）
   img-pane --encode <画像> <桁数> <行数>   その範囲に収まる大きさの指定と中身を出す（bash/img.sh が使う）
   img-pane --view <状態ファイル> <元のペイン>   右のペインの中で動く表示係（直接は使わない）
 
-ペインの中では q で閉じ、ほかのキーで描き直す。元のペインが無くなると自分で閉じる。
+どちらのペインからも Ctrl+q で閉じる。画像のペインの中では q でも閉じ、ほかのキーで描き直す。元のペインが無くなると自分で閉じる。
 """
 import base64
 import fcntl
@@ -35,14 +36,15 @@ def tmux(*args):
     return r.stdout.rstrip("\n") if r.returncode == 0 else None
 
 
-def show(path, keep_zoom=False, stamp=None):
+def show(paths, keep_zoom=False, stamp=None):
     stamp = stamp or time.time_ns()
     owner = os.environ.get("TMUX_PANE")
     if not os.environ.get("TMUX") or not owner:
         sys.exit("img-pane: tmux の中で使う")
-    path = os.path.abspath(path)
-    if not os.path.isfile(path):
-        sys.exit(f"img-pane: ファイルが無い: {path}")
+    paths = [os.path.abspath(p) for p in paths]
+    for path in paths:
+        if not os.path.isfile(path):
+            sys.exit(f"img-pane: ファイルが無い: {path}")
     # ペイン ID は tmux サーバーごとの番号なので、サーバーの PID と組にする
     server = os.environ["TMUX"].split(",")[1]
     os.makedirs(CACHE, exist_ok=True)
@@ -55,7 +57,7 @@ def show(path, keep_zoom=False, stamp=None):
             return
         fd, tmp = tempfile.mkstemp(dir=CACHE)
         with os.fdopen(fd, "w", errors="surrogateescape") as f:
-            f.write(path)
+            f.write("\0".join(paths))
         os.utime(tmp, ns=(stamp, stamp))
         os.replace(tmp, state)
         open_pane(state, owner, keep_zoom)
@@ -79,6 +81,24 @@ def open_pane(state, owner, keep_zoom):
     tmux("set", "-p", "-t", new, "@img_pane_owner", owner)
 
 
+def close(pane):
+    """pane の画像ペイン（pane 自身が画像ペインならそれ）を閉じる。閉じたら True。
+    pane を拡大していて画像ペインが見えていないときは、閉じない"""
+    found = False
+    panes = tmux("list-panes", "-t", pane, "-F",
+                 "#{pane_id} #{pane_in_mode} #{window_zoomed_flag} #{@img_pane_owner}") or ""
+    for line in panes.split("\n"):
+        pid, mode, zoomed, owner = (line.split(" ") + [""] * 4)[:4]
+        if owner and (pane == pid or pane == owner and zoomed != "1"):
+            # 閉じ終わる前に次の画像が来ても新しいペインを開けるよう、先に印を外す
+            tmux("set", "-pu", "-t", pid, "@img_pane_owner")
+            if mode == "1":
+                tmux("send-keys", "-t", pid, "-X", "cancel")
+            tmux("send-keys", "-t", pid, "q")  # 表示係が画像を消してから終わる
+            found = True
+    return found
+
+
 def hook():
     """エージェントを止めないよう、裏に回ってから画像の保存を待つ。失敗しても 0 で終わる。"""
     stamp = time.time_ns()
@@ -95,17 +115,22 @@ def hook():
         for fd in (0, 1, 2):
             os.dup2(null, fd)
         base = os.environ.get("CLAUDE_CODE_TMPDIR") or "/tmp"
-        pattern = f"{base}/claude-{os.getuid()}/*/{session}/images/{max(map(int, nums))}.*"
-        size = -1
+        folder = f"{base}/claude-{os.getuid()}/*/{session}/images"
+        nums = list(dict.fromkeys(nums))  # 貼った順のまま、同じ番号は1回にする
+        sizes, ready = {}, {}
         for _ in range(50):
-            found = glob.glob(pattern)
-            if found:
-                now = os.path.getsize(found[0])
-                if now and now == size:  # 書き終わるまで待つ
-                    show(found[0], keep_zoom=True, stamp=stamp)
-                    return
-                size = now
+            for n in nums:
+                found = [] if n in ready else glob.glob(f"{folder}/{n}.*")
+                if found:
+                    now = os.path.getsize(found[0])
+                    if now and now == sizes.get(n):  # 書き終わるまで待つ
+                        ready[n] = found[0]
+                    sizes[n] = now
+            if len(ready) == len(nums):
+                break
             time.sleep(0.1)
+        if ready:  # 保存されない画像があっても、ある分は出す
+            show([ready[n] for n in nums if n in ready], keep_zoom=True, stamp=stamp)
     except (Exception, SystemExit):
         pass
 
@@ -204,28 +229,34 @@ def wipe(width, height):
     out("\x1b[2J\x1b[H")
 
 
-def draw(path, me):
-    """描けたら True。描く直前に位置が変わっていたら、隣のペインに重ねないよう描かずに False"""
-    try:
-        raw = load(path)
-        geo = geometry(me)
-        if not geo:
-            return False
-        top, left, width, height = geo
-        box = fit(raw, width - 1, height - 1)
-        data = base64.b64encode(raw).decode()
-    except Exception as e:
-        out(f"\x1b[2J\x1b[H表示できない: {path}\r\n{e}".encode(errors="replace").decode())
-        return True
+def draw(paths, me):
+    """ペインの高さを枚数で分けて、上から順に描く。描けたら True。
+    描く直前に位置が変わっていたら、隣のペインに重ねないよう描かずに False"""
+    geo = geometry(me)
+    if not geo:
+        return False
+    top, left, width, height = geo
+    slot = max(height // len(paths), 1)
+    items = []
+    for path in paths[:height]:
+        try:
+            raw = load(path)
+            items.append((fit(raw, width - 1, slot - 1), base64.b64encode(raw).decode()))
+        except Exception as e:
+            items.append((None, f"表示できない: {path}\r\n{e}".encode(errors="replace").decode()))
     wipe(width, height)
     time.sleep(0.1)
-    seq = (f"\x1b]1337;File=inline=1;{box};"
-           f"preserveAspectRatio=1;doNotMoveCursor=1:{data}\x07")
-    # 外側の端末での絶対位置へ動かしてから描き、元の位置へ戻す
-    body = f"\x1b7\x1b[{top + 1};{left + 1}H{seq}\x1b8"
-    if geometry(me) != geo:
-        return False
-    out("\x1bPtmux;" + body.replace("\x1b", "\x1b\x1b") + "\x1b\\")
+    for i, (box, data) in enumerate(items):
+        if box is None:
+            out(f"\x1b[{i * slot + 1};1H{data}")
+            continue
+        seq = (f"\x1b]1337;File=inline=1;{box};"
+               f"preserveAspectRatio=1;doNotMoveCursor=1:{data}\x07")
+        # 外側の端末での絶対位置へ動かしてから描き、元の位置へ戻す
+        body = f"\x1b7\x1b[{top + i * slot + 1};{left + 1}H{seq}\x1b8"
+        if geometry(me) != geo:
+            return False
+        out("\x1bPtmux;" + body.replace("\x1b", "\x1b\x1b") + "\x1b\\")
     return True
 
 
@@ -233,7 +264,9 @@ def view(state, owner):
     me = os.environ["TMUX_PANE"]
     old = termios.tcgetattr(0)
     tty.setcbreak(0)
-    out("\x1b[?25l")
+    # 履歴の残らない代替画面にし、マウスも受け取る。受け取らないと、ホイールで tmux の
+    # 履歴表示（copy-mode）に入って画像が消える
+    out("\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[?25l")
     last, checked, info = None, 0, None
     try:
         while True:
@@ -244,16 +277,21 @@ def view(state, owner):
                     return
                 # 大きさ・位置・接続・ウィンドウの切り替えが変わったら描き直す
                 info = tmux("display", "-p", "-t", me, "#{pane_top} #{pane_left} #{pane_width} "
-                            "#{pane_height} #{session_attached} #{window_active} #{window_zoomed_flag}")
+                            "#{pane_height} #{session_attached} #{window_active} #{window_zoomed_flag} "
+                            "#{pane_in_mode}")
             with open(state, errors="surrogateescape") as f:
-                path = f.read()
+                paths = f.read().split("\0")
                 now = (os.fstat(f.fileno()).st_mtime_ns, info)
-            if info and now != last:
-                last = now if draw(path, me) else None
+            if info and info.endswith(" 1"):
+                last = None  # 履歴表示の間は描かず、抜けたら描き直す
+            elif info and now != last:
+                last = now if draw(paths, me) else None
             if select.select([0], [], [], 0.2)[0]:
-                if os.read(0, 64) == b"q":
+                keys = re.sub(rb"\x1b\[<[\d;]*[Mm]?", b"", os.read(0, 4096))  # マウスの操作は無視する
+                if b"q" in keys:  # 描いている間に2回押されると qq とたまる
                     return
-                last, checked = None, 0
+                if keys:
+                    last, checked = None, 0
     except (KeyboardInterrupt, FileNotFoundError):
         pass
     finally:
@@ -261,6 +299,7 @@ def view(state, owner):
         if geo:
             wipe(geo[2], geo[3])
             time.sleep(0.05)
+        out("\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l")
         termios.tcsetattr(0, termios.TCSADRAIN, old)
 
 
@@ -268,6 +307,8 @@ if __name__ == "__main__":
     a = sys.argv[1:]
     if a == ["--hook"]:
         hook()
+    elif len(a) == 2 and a[0] == "--close":
+        sys.exit(0 if close(a[1]) else 1)
     elif len(a) == 3 and a[0] == "--view":
         view(a[1], a[2])
     elif len(a) == 4 and a[0] == "--encode":
@@ -277,6 +318,6 @@ if __name__ == "__main__":
         except Exception as e:
             sys.exit(f"表示できない: {a[1]}: {e}")
     elif len(a) == 1 and not a[0].startswith("-"):
-        show(a[0])
+        show(a)
     else:
         sys.exit(__doc__)

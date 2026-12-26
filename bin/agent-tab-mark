@@ -8,7 +8,7 @@
 # 出力（改行なし）:
 #   "[blocked] "  承認待ちのペインが 1 つでもある
 #   "[working] "  承認待ちは無く、作業中のペインがある
-#   "[background] "  どちらも無いが、ペインから起動したプロセスが裏で動いている（CPU を使っている）
+#   "[background] "  どちらも無いが、ペインから起動したプロセスが裏で動いている（CPU を使っているか、Claude の Bash が残っている）
 #   "[standby] "  裏のプロセスはあるが、待機しているだけ（CPU をほぼ使っていない）
 #   ""            どれも無い（入力待ち・エージェントなし）
 #
@@ -18,8 +18,8 @@
 # 同じなら、中断されたとみなして数えない（状態ファイルは書き換えない）。
 # 裏で動いているプロセスは、環境変数 TMUX_PANE（起動元のペイン番号）で探す。数えるのは
 #   ・ペインのプロセスの木から切り離されたもの（nohup や setsid で起動したサーバーなど。待機中も数える）
-#   ・Claude の Bash が起動して、まだ残っているもの（コマンドラインに .claude/shell-snapshots/ を持つ
-#     プロセスとその子孫）
+#   ・Claude の Bash が起動して、まだ残っているもの（コマンドラインに .claude/shell-snapshots/ か
+#     __CLAUDE_CC_COMMAND_TEXT を持つプロセスとその子孫。どちらが入るかは Claude Code の版で違う）
 # ペインのシェル、エージェント本体、エージェントが常時つないでいる MCP サーバー、Codex の
 # 常駐サーバー（app-server-daemon）は数えない。
 # 動いているか待機かは、数えたプロセスの CPU 時間（/proc/<pid>/stat の utime + stime）を
@@ -31,6 +31,8 @@
 # Windows の exe（WSL から起動した cmd.exe・powershell.exe など）は、Linux からは中継プロセス
 # （/init <exe のパス> ...）しか見えず、その CPU 時間は Windows 側の動きを映さない。数えた
 # プロセスに中継が 1 つでもあれば、CPU 時間を比べずに動いているとみなす。
+# Claude の Bash が残っているときも同じ。終わるのを待つだけの処理は sleep ばかりで CPU を使わないが、
+# Claude はその完了を待っている。
 # /proc が無い環境（Mac）と、連想配列の無い古い bash では判定しない。
 # 失敗しても何も出さずに 0 で終わる（タブ名を壊さない）。
 
@@ -70,9 +72,9 @@ still_working() {
 
 # セッションのペインから起動して裏に残っているプロセスの番号を bg_pids に入れる。
 # 引数は「ペイン番号|ペインのプロセス番号」の並び。/proc の走査は 1 回だけ行う。
-# 数えた中に Windows の exe の中継プロセスがあれば bg_interop を 1 にする。
+# 数えた中に Windows の exe の中継プロセスか Claude の Bash があれば bg_active を 1 にする。
 bg_pids=()
-bg_interop=0
+bg_active=0
 collect_background() {
   local -A ppid_of args_of root_of pane_of server_ok
   local e pid p rest rec file val server pat=() in_tree from_bash mine depth root
@@ -108,15 +110,16 @@ collect_background() {
     while [ -n "$p" ] && [ "$p" != 0 ] && [ "$p" != 1 ] && [ "$depth" -lt 64 ]; do
       [ "$p" = "$$" ] && mine=1
       [ "$p" = "$root" ] && in_tree=1
-      case "${args_of[$p]:-}" in *.claude/shell-snapshots/*) from_bash=1 ;; esac
+      case "${args_of[$p]:-}" in *.claude/shell-snapshots/* | *__CLAUDE_CC_COMMAND_TEXT*) from_bash=1 ;; esac
       p="${ppid_of[$p]:-}"
       depth=$((depth + 1))
     done
     [ "$mine" = 1 ] && continue
     if [ "$in_tree" = 0 ] || [ "$from_bash" = 1 ]; then
       bg_pids+=("$pid")
+      [ "$from_bash" = 1 ] && bg_active=1
       case "${args_of[$pid]}" in
-        "/init /"*.[eE][xX][eE] | "/init /"*.[eE][xX][eE]" "*) bg_interop=1 ;;
+        "/init /"*.[eE][xX][eE] | "/init /"*.[eE][xX][eE]" "*) bg_active=1 ;;
       esac
     fi
   done
@@ -188,10 +191,10 @@ elif [ "$working" = 1 ]; then
   mark='[working] '
 elif [ -d /proc/self ] && [ "${BASH_VERSINFO[0]:-0}" -ge 4 ]; then
   collect_background "${panes[@]}"
-  if [ "$bg_interop" = 1 ]; then
+  if [ "$bg_active" = 1 ]; then
     mark='[background] '
-    # CPU 時間の記録は更新しないので消す。残すと、中継が終わった直後の見直しで、
-    # 中継より前の記録と比べてしまう（消しておけば待機から始まる）
+    # CPU 時間の記録は更新しないので消す。残すと、中継や Claude の Bash が終わった直後の見直しで、
+    # それより前の記録と比べてしまう（消しておけば待機から始まる）
     rm -f "$dir/tab-$srv-${session#\$}.cpu" 2>/dev/null
   elif [ "${#bg_pids[@]}" -gt 0 ]; then
     mark="[$(cpu_verdict)] "
