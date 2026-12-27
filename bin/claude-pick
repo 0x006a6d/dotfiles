@@ -4,6 +4,7 @@
 # 選べば attach、[新規] を選べば claude / codex / agy / hermes のどれかを選んで新しいセッションで起動する。
 # hermes のほかは確認なしのフラグで起動する (codex だけフラグの名前が違う)。
 # hermes は PC の画面の操作もできるので、確認を外すフラグを付けない (確認の有無は Hermes の承認の設定に従う)。
+HERMES_LOCAL='hermes（この端末）'
 agent_cmd() {
   case "$1" in
     claude) echo 'claude --dangerously-skip-permissions' ;;
@@ -11,6 +12,8 @@ agent_cmd() {
     agy) echo 'agy --dangerously-skip-permissions' ;;
     # hermes は python で動くので、このウィンドウの名前だけ python を hermes と読み替える (終わればシェルの名前に戻る)
     hermes) echo "tmux set -w automatic-rename-format '#{?#{m/ri:^python,#{pane_current_command}},hermes,#{pane_current_command}}'; hermes" ;;
+    # この端末の Basalt のモデルで始める (中で /model qwen4-wsl・nano-wsl に切り替えられる)
+    "$HERMES_LOCAL") echo "$(agent_cmd hermes) -m muse-wsl" ;;
   esac
 }
 # set -m: ジョブ制御を有効にしてエージェントを独立したプロセスグループにする (tmux のウィンドウ名が bash でなく claude 等になる)
@@ -43,7 +46,14 @@ select opt in "${options[@]}"; do
       exit 0 ;;
     "[新規セッション]")
       PS3=$'\n起動するエージェント (番号): '
-      select agent in claude codex agy hermes; do
+      agents=(claude codex agy hermes)
+      # Basalt と hermes の両方の設定に muse-wsl がある端末でだけ出す
+      # (hermes に別名が無いと、muse-wsl という名前のまま既定の接続先へ送られる)
+      if grep -qs '"muse-wsl"' "$HOME/.config/basalt/basalt_config.json" &&
+        grep -qsE '^  muse-wsl:' "$HOME/.hermes/config.yaml"; then
+        agents+=("$HERMES_LOCAL")
+      fi
+      select agent in "${agents[@]}"; do
         [ -n "${agent:-}" ] && break
         echo "無効な選択です。番号で入力してください。"
       done
