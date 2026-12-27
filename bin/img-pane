@@ -275,9 +275,10 @@ def view(state, owner):
                 panes = tmux("list-panes", "-a", "-F", "#{pane_id}")
                 if panes is None or owner not in panes.split("\n"):
                     return
-                # 大きさ・位置・接続・ウィンドウの切り替えが変わったら描き直す
+                # 大きさ・位置・接続・ウィンドウの切り替えが変わったら描き直す。別のペインの開け閉めでも
+                # tmux が画面全体を描き直して画像が消えるので、全体の割り付け（window_layout）も見る
                 info = tmux("display", "-p", "-t", me, "#{pane_top} #{pane_left} #{pane_width} "
-                            "#{pane_height} #{session_attached} #{window_active} #{window_zoomed_flag} "
+                            "#{pane_height} #{window_layout} #{session_attached} #{window_active} #{window_zoomed_flag} "
                             "#{pane_in_mode}")
             with open(state, errors="surrogateescape") as f:
                 paths = f.read().split("\0")
