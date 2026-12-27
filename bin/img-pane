@@ -29,6 +29,12 @@ CACHE = os.path.expanduser("~/.cache/img-pane")
 # tmux が 1 回に受け取れるのは 1MB まで。base64 で 4/3 倍になる分を引いておく
 MAX_BYTES = 740_000
 MAX_SIDE = 2000
+# 0.5 秒の間に端末への書き出しが 1 行あたりこれより増えたら、tmux が画面全体を描き直したとみなす。
+# 実測（tmux 3.4 と 3.7b）では、全体の描き直しは 1 行あたり 22 バイト以上、ふだんの表示は 7 バイト以下
+REDRAW_BYTES = 20
+# 画像ペインを拡大している間は、境界線を描かないぶん少なく、6 バイトのことがある。
+# ステータス行の変化を描き直しと間違えることもあるが、余分に 1 回描くだけで済む
+ZOOMED_BYTES = 5
 
 
 def tmux(*args):
@@ -229,13 +235,37 @@ def wipe(width, height):
     out("\x1b[2J\x1b[H")
 
 
-def draw(paths, me):
-    """ペインの高さを枚数で分けて、上から順に描く。描けたら True。
-    描く直前に位置が変わっていたら、隣のペインに重ねないよう描かずに False"""
-    geo = geometry(me)
-    if not geo:
-        return False
-    top, left, width, height = geo
+def written(me):
+    """つながっている端末ごとの (これまでの書き出し量, 行数)"""
+    s = tmux("list-clients", "-t", me, "-F", "#{client_written} #{client_height} #{client_name}")
+    rows = [line.split(" ", 2) for line in (s or "").split("\n") if line]
+    # tmux -C でつながった相手は画面を持たず、行数が空になる
+    return {name: (int(n), int(h)) for n, h, name in rows if h.isdigit()}
+
+
+def grown(new, old, rate, sent=0):
+    """old から new までに、画像として送った分を除いて、画面全体の描き直しに当たる量が書き出されたか"""
+    return any(name in old and n - old[name][0] - sent > h * rate for name, (n, h) in new.items())
+
+
+def sent_total(path, add=0):
+    """同じウィンドウの画像ペインが送った量の合計。互いの送信を描き直しと間違えないよう、ファイルで分け合う。
+    ディスクの空きが無い等で読み書きできなければ None"""
+    try:
+        with open(path, "a+") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            f.seek(0)
+            total = int(f.read() or 0) + add
+            if add:
+                f.truncate(0)
+                f.write(str(total))
+        return total
+    except (OSError, ValueError):
+        return None
+
+
+def encode(paths, width, height):
+    """描く中身を作る。大きい画像は縮めるのに時間がかかるので、描き直しでは使い回す"""
     slot = max(height // len(paths), 1)
     items = []
     for path in paths[:height]:
@@ -244,8 +274,18 @@ def draw(paths, me):
             items.append((fit(raw, width - 1, slot - 1), base64.b64encode(raw).decode()))
         except Exception as e:
             items.append((None, f"表示できない: {path}\r\n{e}".encode(errors="replace").decode()))
-    wipe(width, height)
-    time.sleep(0.1)
+    return slot, items
+
+
+def draw(slot, items, me, geo, clean, count):
+    """ペインの高さを枚数で分けて、上から順に描く。描けたら、描く前の (書き出し量, 送った量の合計)。
+    描く直前に位置が変わっていたら、隣のペインに重ねないよう描かずに None。
+    clean: 前の画像を消してから描く。同じ画像の描き直しでは、ちらつくので消さない"""
+    top, left, width, height = geo
+    if clean:
+        wipe(width, height)
+        time.sleep(0.1)
+    before = written(me), sent_total(count) or 0
     for i, (box, data) in enumerate(items):
         if box is None:
             out(f"\x1b[{i * slot + 1};1H{data}")
@@ -255,19 +295,24 @@ def draw(paths, me):
         # 外側の端末での絶対位置へ動かしてから描き、元の位置へ戻す
         body = f"\x1b7\x1b[{top + i * slot + 1};{left + 1}H{seq}\x1b8"
         if geometry(me) != geo:
-            return False
+            return None
+        sent_total(count, len(body))
         out("\x1bPtmux;" + body.replace("\x1b", "\x1b\x1b") + "\x1b\\")
-    return True
+    return before
 
 
 def view(state, owner):
     me = os.environ["TMUX_PANE"]
+    server = os.environ["TMUX"].split(",")[1]
+    count = None  # 送った量を分け合うファイル。ウィンドウごとに1つ
     old = termios.tcgetattr(0)
     tty.setcbreak(0)
     # 履歴の残らない代替画面にし、マウスも受け取る。受け取らないと、ホイールで tmux の
     # 履歴表示（copy-mode）に入って画像が消える
     out("\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[?25l")
     last, checked, info = None, 0, None
+    made, content = None, None  # 作ってある中身と、それが何のものか
+    base, prev, sent, drawn, lost, gap, calm, seen, tries = {}, {}, 0, 0, False, 1, 0, False, 0
     try:
         while True:
             if time.time() - checked > 0.5:
@@ -279,20 +324,55 @@ def view(state, owner):
                 # tmux が画面全体を描き直して画像が消えるので、全体の割り付け（window_layout）も見る
                 info = tmux("display", "-p", "-t", me, "#{pane_top} #{pane_left} #{pane_width} "
                             "#{pane_height} #{window_layout} #{session_attached} #{window_active} #{window_zoomed_flag} "
-                            "#{pane_in_mode}")
+                            "#{pane_in_mode} #{window_id} "
+                            # 画像ペインが見えているか。拡大中に見えるのは、選ばれているペインだけ
+                            "#{&&:#{!=:#{window_active_clients},0},#{||:#{!=:#{window_zoomed_flag},1},#{pane_active}}}")
+                if info:
+                    info, window, flag = info.rsplit(" ", 2)
+                    seen, path = flag == "1", os.path.join(CACHE, f"{server}-w{window.lstrip('@')}.sent")
+                    if path != count:  # 最初と、別のウィンドウへ移されたとき
+                        count, base, sent = path, {}, sent_total(path) or 0
+                # 割り付けが変わらなくても、どこかのセッションの tmux set や popup などで tmux は画面全体を
+                # 描き直し、画像を空白で上書きする。知らせる仕組みが無いので、端末への書き出し量で見分ける
+                now_written, total = written(me), sent_total(count) if count else None
+                if total is None:  # 自分の送信と区別できないので、見分けるのをやめる
+                    now_written, total = {}, sent
+                rate = ZOOMED_BYTES if info and info.split(" ")[-2] == "1" else REDRAW_BYTES
+                # 書き出しが落ち着いたら調べる。左のペインの出力が続いている間も、ときどき調べる
+                if not grown(now_written, prev, rate) or checked - calm > 5:
+                    calm = checked
+                    lost = lost or grown(now_written, base, rate, total - sent)
+                    # 送った画像がまだ端末に書き出されきっていなければ、残りを描き直しと間違えないよう少し待つ
+                    arrived = all(n - base[c][0] >= total - sent for c, (n, _) in now_written.items() if c in base)
+                    if arrived or checked - drawn > 3:
+                        # tmux は、画面を描き直す直前に受け取った画像を捨てる。見えているのに届いていなければ
+                        # 送り直す。遅い回線など、受け取りきれない端末もあるので 3 回まで
+                        if total != sent:  # 前に調べた後で送ったものがあるときだけ数える
+                            tries = 0 if arrived else tries + 1
+                        lost = lost or not arrived and tries <= 3
+                        base, sent = now_written, total
+                prev = now_written
             with open(state, errors="surrogateescape") as f:
                 paths = f.read().split("\0")
                 now = (os.fstat(f.fileno()).st_mtime_ns, info)
-            if info and info.endswith(" 1"):
-                last = None  # 履歴表示の間は描かず、抜けたら描き直す
-            elif info and now != last:
-                last = now if draw(paths, me) else None
+            if not info or not seen or info.endswith(" 1"):
+                last = None  # 隠れている間と履歴表示の間は描かず、見えるようになったら描く
+            elif now != last or lost and time.time() - drawn > gap:
+                geo = geometry(me)
+                if geo and made != (now[0], geo[2:]):
+                    content, made = encode(paths, geo[2], geo[3]), (now[0], geo[2:])
+                done = geo and draw(*content, me, geo, now != last, count)
+                if done:
+                    # 左のペインの大きな出力も描き直しに見える。続くときは間隔を延ばし、画像を送り続けない
+                    gap = min(gap * 2, 10) if now == last and time.time() - drawn < 15 else 1
+                    (base, sent), prev, drawn, lost = done, done[0], time.time(), False
+                last = now if done else None
             if select.select([0], [], [], 0.2)[0]:
                 keys = re.sub(rb"\x1b\[<[\d;]*[Mm]?", b"", os.read(0, 4096))  # マウスの操作は無視する
                 if b"q" in keys:  # 描いている間に2回押されると qq とたまる
                     return
-                if keys:
-                    last, checked = None, 0
+                if keys:  # 画像ファイルも読み直す
+                    last, made, checked = None, None, 0
     except (KeyboardInterrupt, FileNotFoundError):
         pass
     finally:
