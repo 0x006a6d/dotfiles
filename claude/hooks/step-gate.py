@@ -16,6 +16,7 @@ import json, os, re, sys, datetime
 HOME = os.path.expanduser("~")
 OFF = HOME + "/.claude/step_gate_off"
 FREE = ("/0000_ToDo/",)
+GROVE = ("/research/grove-insight", "/research/grove-search")
 GATE_DIR = os.path.realpath(HOME + "/.claude/cause_gate")
 GUARD = r"(step-gate\.py|cause-gate\.py|step_gate_off|settings\.json)"
 RUNS = r"(\bpython\d?(\.\d+)?\b|(?:^|[;&|(]\s*)\S*\.py\b|godot|blender|\bffmpeg\b|\bcurl\b[^|;&]*\s(-d|--data|-X\s*POST|-F)\b|\bgit\s+(commit|push)\b)"
@@ -108,6 +109,12 @@ def main():
         block("このフック・settings.json・step_gate_off は Claude が書き換えない。")
     if tool in EDITS and re.search(GUARD, ti.get("file_path") or ""):
         block("このフック・settings.json・step_gate_off は Claude が書き換えない。")
+
+    # grove-insight・grove-search が起動した検索役・判定役・各役は、調査の作業場所の下を作業フォルダにして動く。
+    # 宣言のコマンドを打てないので、ここから先の照合の対象から外す（上の書き換えの検査は外さない）
+    cwd = os.path.realpath(d.get("cwd") or "/")
+    if any(cwd.startswith(os.path.realpath(HOME + g) + "/") for g in GROVE):
+        sys.exit(0)
 
     # ほかの会話の記録を書き換えてその会話の cause-gate を通せないよう、記録はこの会話の分だけ通す
     # session_id は cause-gate と同じく変換せずに使い、記録名に使えない ID の記録は通さない
